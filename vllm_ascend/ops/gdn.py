@@ -761,8 +761,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
-        # 2. Recurrent attention. Keep raw gate/beta projections for the A5
-        # recurrent kernel; prefill still applies its existing preprocessing.
+        # 2. Recurrent attention. Keep raw gate/beta projections for supported
+        # A2/A3/A5 recurrent kernels; prefill keeps its existing preprocessing.
         use_upstream_recurrent = spec_sequence_masks is not None and (
             attn_metadata.spec_decode_metadata.use_upstream_recurrent
             or (spec_state_indices_tensor.ndim == 2 and spec_state_indices_tensor.shape[1] > _MAX_RECURRENT_GDN_TOKENS)

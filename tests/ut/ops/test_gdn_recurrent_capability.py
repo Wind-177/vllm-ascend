@@ -88,9 +88,9 @@ def test_fusion_probe_without_resolver(fusion_backend, monkeypatch, op, expected
     assert gdn._supports_fused_recurrent_gdn() is expected
 
 
-def test_fusion_probe_skips_backend_on_non_a5(fusion_backend, monkeypatch):
+def test_fusion_probe_skips_backend_on_unsupported_hardware(fusion_backend, monkeypatch):
     monkeypatch.setattr(gdn, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
-    fusion_backend._get_direct_op = Mock(side_effect=AssertionError("non-A5 backend probe"))
+    fusion_backend._get_direct_op = Mock(side_effect=AssertionError("unsupported hardware backend probe"))
     assert not gdn._supports_fused_recurrent_gdn()
     fusion_backend._get_direct_op.assert_not_called()
 
