@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_ascend.ops import gdn
+from vllm_ascend.attention import gdn
 
 
 def test_recurrent_gate_bias_materializes_after_meta_weight_load():

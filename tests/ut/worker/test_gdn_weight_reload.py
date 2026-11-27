@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import builtins
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -10,10 +11,32 @@ import torch
 from torch import nn
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
+from vllm_ascend.attention.gdn import _refresh_recurrent_gate_bias
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.ops.gdn import _refresh_recurrent_gate_bias
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker
+
+
+def _init_update_state(worker):
+    worker._weight_update_active = True
+    worker._static_kernel_runtime_initialized = False
+    worker._weight_update_is_draft = False
+    worker._incomplete_weight_updates = set()
+    worker._kv_cache_reclaimable = False
+    worker._weight_update_kv_cache_loan = ExitStack()
+    worker.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_index=0, world_size=1),
+        speculative_config=None,
+    )
+    worker.rank = 0
+    worker.device = torch.device("cpu")
+
+
+def _model_refresh_hook(worker):
+    if vllm_version_is("0.34.0"):
+        return worker.model_runner.reset_lora_state
+    return worker.model_runner.on_target_weights_replaced
 
 
 @pytest.fixture(autouse=True, params=[AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -33,11 +56,11 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
     worker = NPUWorker.__new__(NPUWorker)
     worker.model_runner = MagicMock()
     worker.weight_transfer_engine = MagicMock()
-    worker._weight_update_active = True
+    _init_update_state(worker)
     original_import = builtins.__import__
 
     def reject_gdn_import(name, *args, **kwargs):
-        if name == "vllm_ascend.ops.gdn" or name.startswith(("fla_npu", "triton")):
+        if name == "vllm_ascend.attention.gdn" or name.startswith(("fla_npu", "triton")):
             raise AssertionError(f"Unsupported hardware imported optional GDN dependency: {name}")
         return original_import(name, *args, **kwargs)
 
@@ -49,7 +72,7 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
         worker.model_runner.reload_weights.assert_called_once_with()
     else:
         worker.weight_transfer_engine.finish_weight_update.assert_called_once_with()
-        worker.model_runner.reset_lora_state.assert_called_once_with()
+        _model_refresh_hook(worker).assert_called_once_with()
         assert not worker._weight_update_active
 
 
@@ -73,7 +96,11 @@ def _make_worker(model, use_v2=True):
             reload_weights(config, model, **kwargs)
 
     worker.model_runner = SimpleNamespace(
-        model=model, get_model=lambda: model, reload_weights=load, reset_lora_state=MagicMock()
+        model=model,
+        get_model=lambda: model,
+        reload_weights=load,
+        reset_lora_state=MagicMock(),
+        on_target_weights_replaced=MagicMock(),
     )
     return worker
 
@@ -129,7 +156,7 @@ def test_failed_reload_does_not_refresh_gdn_bias():
 def test_weight_transfer_refreshes_gdn_bias_only_after_finish():
     model = _make_model()
     worker = _make_worker(model)
-    worker._weight_update_active = True
+    _init_update_state(worker)
     worker.weight_transfer_engine = MagicMock()
     layer = model.linear_attn
     cached = layer._recurrent_dt_bias_fp32
@@ -151,13 +178,13 @@ def test_weight_transfer_refreshes_gdn_bias_only_after_finish():
     torch.testing.assert_close(cached, layer.dt_bias.float(), rtol=0, atol=0)
     assert cached.data_ptr() == address
     assert not worker._weight_update_active
-    worker.model_runner.reset_lora_state.assert_called_once_with()
+    _model_refresh_hook(worker).assert_called_once_with()
 
 
 def test_failed_weight_transfer_finish_does_not_refresh_gdn_bias():
     model = _make_model()
     worker = _make_worker(model)
-    worker._weight_update_active = True
+    _init_update_state(worker)
     worker.weight_transfer_engine = MagicMock()
     before = model.linear_attn._recurrent_dt_bias_fp32.clone()
 
@@ -170,4 +197,4 @@ def test_failed_weight_transfer_finish_does_not_refresh_gdn_bias():
     with pytest.raises(RuntimeError, match="finish failed"):
         worker.finish_weight_update()
     torch.testing.assert_close(model.linear_attn._recurrent_dt_bias_fp32, before)
-    worker.model_runner.reset_lora_state.assert_not_called()
+    _model_refresh_hook(worker).assert_not_called()
