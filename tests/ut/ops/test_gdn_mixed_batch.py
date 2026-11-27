@@ -698,7 +698,7 @@ def test_prefill_gathers_only_selected_rows_from_padded_state(padded_state) -> N
 
 
 @pytest.mark.parametrize(
-    "mode", ["decode", "spec", "mixed", "spec_fallback", "spec_at_limit", "spec_wide", "spec_recover"]
+    "mode", ["decode", "spec", "mixed", "spec_fallback", "spec_at_limit", "spec_wide", "spec_recover", "decode_no_bias"]
 )
 def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     """Only the native fused kernel may consume raw gates and unnormalized Q/K."""
@@ -706,10 +706,13 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
 
     is_spec = mode.startswith("spec")
     use_recovery = mode == "spec_recover"
+    missing_bias = mode == "decode_no_bias"
     use_fallback = mode in ("spec_fallback", "spec_wide")
     query_len = 9 if mode == "spec_wide" else 8 if mode == "spec_at_limit" else 2
     layer = _make_layer()
     layer.use_gdn_recoverssm = use_recovery
+    if missing_bias:
+        layer._recurrent_dt_bias_fp32 = None
     layer.head_k_dim = layer.head_v_dim = 128
     layer.key_dim = layer.value_dim = 128
     layer.conv1d = nn.Conv1d(1, 384, 2, bias=False).to(torch.bfloat16)
@@ -723,8 +726,8 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         layer.kv_cache = (torch.zeros(2, 1, 384), torch.zeros(tokens, 1, 128, 128))
     if mode != "mixed":
         meta.num_prefills = meta.num_prefill_tokens = 0
-        meta.num_decodes = 4 if mode == "decode" else 0
-        meta.num_decode_tokens = 4 if mode == "decode" else 0
+        meta.num_decodes = 4 if mode in ("decode", "decode_no_bias") else 0
+        meta.num_decode_tokens = 4 if mode in ("decode", "decode_no_bias") else 0
         meta.num_actual_tokens = tokens
         meta.num_spec_decodes = 2 if is_spec else 0
         meta.num_spec_decode_tokens = tokens if is_spec else 0
@@ -750,11 +753,12 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     calls = []
 
     def recurrent(q, k, v, state, **kwargs):
-        for tensor in (q, k, v):
-            assert tensor.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
-            assert tensor.stride(-1) == 1
-        assert k.storage_offset() - q.storage_offset() == 128
-        assert v.storage_offset() - q.storage_offset() == 256
+        if not missing_bias:
+            for tensor in (q, k, v):
+                assert tensor.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
+                assert tensor.stride(-1) == 1
+            assert k.storage_offset() - q.storage_offset() == 128
+            assert v.storage_offset() - q.storage_offset() == 256
         calls.append((q, k, kwargs))
         return v.clone()
 
@@ -786,7 +790,9 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         norm = stack.enter_context(
             patch(
                 "vllm_ascend.attention.gdn.l2norm_fwd",
-                side_effect=(lambda x: x + 1) if use_fallback else AssertionError("external recurrent L2 norm"),
+                side_effect=(lambda x: x + 1)
+                if use_fallback or missing_bias
+                else AssertionError("external recurrent L2 norm"),
             )
         )
         stack.enter_context(
@@ -829,6 +835,23 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         return
 
     recovery.assert_not_called()
+    if missing_bias:
+        fallback.assert_not_called()
+        chunk.assert_not_called()
+        gate.assert_called_once()
+        assert gate.call_args.args[3] is layer.dt_bias
+        assert norm.call_count == 2
+        assert len(calls) == 1
+        q, k, kwargs = calls[0]
+        torch.testing.assert_close(q, packed[:, :128].reshape(tokens, 1, 128) + 1)
+        torch.testing.assert_close(k, packed[:, 128:256].reshape(tokens, 1, 128) + 1)
+        torch.testing.assert_close(kwargs["g"], a.float() + 10)
+        torch.testing.assert_close(kwargs["beta"], b + 20)
+        for flag in ("use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel", "A_log", "dt_bias"):
+            assert flag not in kwargs
+        torch.testing.assert_close(output, packed[:, 256:].reshape(tokens, 1, 128))
+        return
+
     if use_fallback:
         assert calls == []
         fallback.assert_called_once()

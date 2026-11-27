@@ -680,6 +680,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.head_k_dim == 128
             and self.head_v_dim == 128
             and self.A_log.dtype == torch.float32
+            and recurrent_dt_bias is not None
             and recurrent_dt_bias.dtype == torch.float32
             and _supports_fused_recurrent_gdn()
         )
