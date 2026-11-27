@@ -578,6 +578,11 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     calls = []
 
     def recurrent(q, k, v, state, **kwargs):
+        for tensor in (q, k, v):
+            assert tensor.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
+            assert tensor.stride(-1) == 1
+        assert k.storage_offset() - q.storage_offset() == 128
+        assert v.storage_offset() - q.storage_offset() == 256
         calls.append((q, k, kwargs))
         return v.clone()
 

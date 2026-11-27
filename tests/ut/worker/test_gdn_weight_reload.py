@@ -16,19 +16,19 @@ from vllm_ascend.ops.gdn import _refresh_recurrent_gate_bias
 from vllm_ascend.worker.worker import NPUWorker
 
 
-@pytest.fixture(autouse=True)
-def _use_a5_profile(monkeypatch):
+@pytest.fixture(autouse=True, params=[AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+def _use_fusion_profile(monkeypatch, request):
     monkeypatch.setattr(
         "vllm_ascend.worker.worker.get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A5),
+        lambda: get_hardware_profile(request.param),
     )
 
 
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType._310P])
 @pytest.mark.parametrize("operation", ["reload_weights", "finish_weight_update"])
-def test_non_a5_weight_update_does_not_import_gdn(monkeypatch, device_type, operation):
+def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, operation):
     monkeypatch.setattr(
-        "vllm_ascend.worker.worker.get_current_hardware_profile", lambda: get_hardware_profile(device_type)
+        "vllm_ascend.worker.worker.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType._310P),
     )
     worker = NPUWorker.__new__(NPUWorker)
     worker.model_runner = MagicMock()
@@ -38,7 +38,7 @@ def test_non_a5_weight_update_does_not_import_gdn(monkeypatch, device_type, oper
 
     def reject_gdn_import(name, *args, **kwargs):
         if name == "vllm_ascend.ops.gdn" or name.startswith(("fla_npu", "triton")):
-            raise AssertionError(f"Non-A5 weight update imported optional GDN dependency: {name}")
+            raise AssertionError(f"Unsupported hardware imported optional GDN dependency: {name}")
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", reject_gdn_import)

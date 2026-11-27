@@ -246,6 +246,7 @@ def _flatten_recurrent_state_indices(
 # output when a sequence exceeds this many tokens. Wider speculative windows
 # must use the uncapped FLA Triton recurrent kernel instead.
 _MAX_RECURRENT_GDN_TOKENS = 8
+_MAX_RECURRENT_GDN_DMA_GAP_BYTES = (1 << 32) - 1
 
 
 def _split_head_first_conv_output(
@@ -266,14 +267,35 @@ def _rearrange_decode_qkv(
     value_dim: int,
     head_k_dim: int,
     head_v_dim: int,
+    *,
+    allow_strided: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Expose contiguous token-major Q/K/V without an intermediate concat.
+    """Split decode QKV, preserving views for the native fused recurrent API.
 
-    Multi-token split views can have gaps between rows, so each component
-    still needs its own contiguous buffer. Single-token views need no copy.
+    Packed rows may have padding and a storage offset. The native API accepts
+    those views when each head is contiguous and the DMA row gap fits uint32.
+    Other backends and unsupported layouts retain the contiguous contract.
     """
     num_tokens = mixed_qkv.shape[0]
     query, key, value = mixed_qkv.split((key_dim, key_dim, value_dim), dim=-1)
+    if (
+        allow_strided
+        and num_tokens > 0
+        and mixed_qkv.dtype == torch.bfloat16
+        and head_k_dim == head_v_dim == 128
+        and key_dim > 0
+        and key_dim % head_k_dim == 0
+        and value_dim % key_dim == 0
+        and 1 <= value_dim // key_dim <= 16
+        and mixed_qkv.stride(-1) == 1
+        and mixed_qkv.stride(0) >= 2 * key_dim + value_dim
+        and (mixed_qkv.stride(0) - head_k_dim) * mixed_qkv.element_size() <= _MAX_RECURRENT_GDN_DMA_GAP_BYTES
+    ):
+        return (
+            query.view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
+            key.view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
+            value.view(1, num_tokens, value_dim // head_v_dim, head_v_dim),
+        )
     return (
         query.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
         key.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
@@ -558,6 +580,24 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
 
+        # Select the recurrent backend before splitting QKV so only the native
+        # fused API receives strided views; fallback inputs remain contiguous.
+        use_upstream_recurrent = spec_sequence_masks is not None and (
+            attn_metadata.spec_decode_metadata.use_upstream_recurrent
+            or (spec_state_indices_tensor.ndim == 2 and spec_state_indices_tensor.shape[1] > _MAX_RECURRENT_GDN_TOKENS)
+        )
+        recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
+        fuse_recurrent = (
+            # The upstream fallback consumes preprocessed gate/beta and Q/K.
+            not use_upstream_recurrent
+            and mixed_qkv.dtype == torch.bfloat16
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.A_log.dtype == torch.float32
+            and recurrent_dt_bias.dtype == torch.float32
+            and _supports_fused_recurrent_gdn()
+        )
+
         # 1. Convolution sequence transformation
         conv_weights_T = _get_packed_conv_weights(self)
         if spec_sequence_masks is not None:
@@ -689,6 +729,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                             self.value_dim // self.tp_size,
                             self.head_k_dim,
                             self.head_v_dim,
+                            allow_strided=fuse_recurrent,
                         )
                         mixed_qkv_non_spec = mixed_qkv_non_spec[num_decode_tokens:]
                         prefill_starts = attn_metadata.prefill_query_start_loc
@@ -741,6 +782,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
+                allow_strided=fuse_recurrent,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -757,27 +799,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
+                allow_strided=fuse_recurrent,
             )
         else:
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
         # 2. Recurrent attention. Keep raw gate/beta projections for supported
         # A2/A3/A5 recurrent kernels; prefill keeps its existing preprocessing.
-        use_upstream_recurrent = spec_sequence_masks is not None and (
-            attn_metadata.spec_decode_metadata.use_upstream_recurrent
-            or (spec_state_indices_tensor.ndim == 2 and spec_state_indices_tensor.shape[1] > _MAX_RECURRENT_GDN_TOKENS)
-        )
-        recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
-        fuse_recurrent = (
-            # The upstream fallback consumes preprocessed gate/beta and Q/K.
-            not use_upstream_recurrent
-            and mixed_qkv.dtype == torch.bfloat16
-            and self.head_k_dim == 128
-            and self.head_v_dim == 128
-            and self.A_log.dtype == torch.float32
-            and recurrent_dt_bias.dtype == torch.float32
-            and _supports_fused_recurrent_gdn()
-        )
         recurrent_fusion_kwargs = {}
         if fuse_recurrent:
             g, beta = a.unsqueeze(0), b.unsqueeze(0)
