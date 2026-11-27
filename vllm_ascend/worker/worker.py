@@ -1484,8 +1484,8 @@ class NPUWorker(WorkerBase):
         if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
             return
 
-        # Non-A5 workers, including 310P, must not import optional GDN dependencies.
-        # Keep the optional GDN implementation lazy for worker initialization.
+        # Workers without FLA_GDN_RECURRENT_FUSION (e.g. 310P) return before
+        # importing optional GDN dependencies. Keep this import lazy.
         from vllm_ascend.ops.gdn import refresh_recurrent_gate_biases
 
         refresh_recurrent_gate_biases(self.model_runner.get_model())
