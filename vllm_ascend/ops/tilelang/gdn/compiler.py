@@ -9,6 +9,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import platform
 import shutil
 import time
 from functools import cache
@@ -160,29 +161,43 @@ def compile_one(func, name, output, readonly, auto_sync=True, cce_auto_sync=True
     return entry
 
 
+def _cube_scopes(code):
+    for match in re.finditer(r"\bif\s+ASCEND_IS_AIC\s*\{", code):
+        opening = match.end() - 1
+        level = 1
+        end = opening + 1
+        while level and end < len(code):
+            if code[end] == "{":
+                level += 1
+            elif code[end] == "}":
+                level -= 1
+            end += 1
+        if level:
+            raise RuntimeError("Unterminated Cube lowering scope")
+        yield opening, end
+
+
 def apply_schedule(code, ratio=3, key_heads=8):
     spec = Specification(key_heads=key_heads, value_heads=key_heads * ratio)
-    first = code.index("if ASCEND_IS_AIC {")
-    second = code.index("if ASCEND_IS_AIC {", first + 1)
-    opening = code.index("{", second)
-    level = 1
-    end = opening + 1
-    while level:
-        if code[end] == "{":
-            level += 1
-        elif code[end] == "}":
-            level -= 1
-        end += 1
-    original = code[opening + 1 : end - 1]
     expected = {
         "CrossCoreWaitFlag(0)": 1,
         "CrossCoreWaitFlag(2)": 1,
         "CrossCoreWaitFlag(3)": 1,
         "gemm_v0<": 1,
     }
-    for token, count in expected.items():
-        if original.count(token) != count:
-            raise RuntimeError(f"Cube lowering anchor {token}: {original.count(token)} != {count}")
+    candidates = [
+        (opening, end)
+        for opening, end in _cube_scopes(code)
+        if all(code[opening + 1 : end - 1].count(token) == count for token, count in expected.items())
+    ]
+    # Resource initialization may emit a separate Cube scope. Match the stub's
+    # instructions instead of depending on its ordinal in the generated source.
+    candidates = [
+        (opening, end) for opening, end in candidates if not any(opening < child < end for child, _ in candidates)
+    ]
+    if len(candidates) != 1:
+        raise RuntimeError(f"Expected one matching Cube lowering scope, found {len(candidates)}")
+    opening, end = candidates[0]
     # The reserved L1 banks start above all original compiler allocations.
     widths = {"float": 4, "bfloat16_t": 2, "int": 4, "uint32_t": 4, "int32_t": 4}
     for dtype, count, offset in re.findall(r"ascend_l1.GetWithOffset<(\w+)>\((\d+), (\d+)\)", code):
@@ -206,19 +221,10 @@ def apply_schedule(code, ratio=3, key_heads=8):
     )
     code = code[:p] + helper + "\n" + code[p:]
     # Only the private scope is allowed to own Cube event instructions.
-    start = code.index("if ASCEND_IS_AIC {", code.index('extern "C" __global__'))
-    opening = code.index("{", start)
-    level = 1
-    end = opening + 1
-    while level:
-        if code[end] == "{":
-            level += 1
-        elif code[end] == "}":
-            level -= 1
-        end += 1
-    outer = code[start:end]
-    if re.search(r"AscendC::(?:SetFlag|WaitFlag)<", outer):
-        raise RuntimeError("generated Cube event instructions escaped owned scope")
+    kernel = code[code.index('extern "C" __global__') :]
+    for opening, end in _cube_scopes(kernel):
+        if re.search(r"AscendC::(?:SetFlag|WaitFlag)<", kernel[opening + 1 : end - 1]):
+            raise RuntimeError("generated Cube event instructions escaped owned scope")
     return code
 
 
@@ -231,7 +237,7 @@ def checked_path(root, relative, checksum):
 
 def cann_fingerprint():
     root = Path(os.environ["ASCEND_HOME_PATH"]).resolve()
-    info = root / "aarch64-linux/ascend_toolkit_install.info"
+    info = root / f"{platform.machine()}-linux/ascend_toolkit_install.info"
     return digest(info)
 
 

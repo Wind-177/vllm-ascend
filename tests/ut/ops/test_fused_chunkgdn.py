@@ -247,19 +247,34 @@ class TestG0Workspace(unittest.TestCase):
                 Specification(key_heads=hk, value_heads=hv)
 
     def test_prepare_cube_uses_rank_local_geometry(self):
-        # Simulate only the pinned compiler anchors. Exercise the real C++ injection.
-        stub = (
-            'extern "C" __global__ void main() { if ASCEND_IS_AIC {} if ASCEND_IS_AIC {'
-            "CrossCoreWaitFlag(0); gemm_v0<x>(); CrossCoreWaitFlag(2); CrossCoreWaitFlag(3); }}"
-        )
-        for hk, ratio in product((2, 4, 8, 16), (2, 3, 4)):
-            with self.subTest(hk=hk, ratio=ratio):
+        body = "if ASCEND_IS_AIC {CrossCoreWaitFlag(0); gemm_v0<x>(); CrossCoreWaitFlag(2); CrossCoreWaitFlag(3); }}"
+        # The released wheel emits one Cube scope; other builds add resource setup.
+        for hk, ratio, setup in product((2, 4, 8, 16), (2, 3, 4), ("", "if ASCEND_IS_AIC { init_resource(); }")):
+            with self.subTest(hk=hk, ratio=ratio, setup=setup):
+                stub = 'extern "C" __global__ void main() { ' + setup + body
                 cpp = apply_schedule(stub, ratio, hk)
                 task_heads = 4 if ratio == 2 and hk >= 4 else 2
                 self.assertIn(f"constexpr int kRatio = {ratio};", cpp)
                 self.assertIn(f"constexpr int kKeyHeads = {hk};", cpp)
                 self.assertIn(f"constexpr int kKeyHeadsPerTask = {task_heads};", cpp)
+                self.assertIn(setup, cpp)
+                self.assertEqual(cpp.count("gdn_prefetch::cube(block,"), 1)
         self.assertEqual(apply_schedule(stub), apply_schedule(stub, 3, 8))
+
+    def test_prepare_cube_rejects_missing_or_ambiguous_stub(self):
+        body = "if ASCEND_IS_AIC {CrossCoreWaitFlag(0); gemm_v0<x>(); CrossCoreWaitFlag(2); CrossCoreWaitFlag(3); }"
+        for count in (0, 2):
+            with self.subTest(count=count), self.assertRaisesRegex(RuntimeError, "one matching Cube lowering scope"):
+                apply_schedule('extern "C" __global__ void main() {' + body * count + "}")
+
+    def test_prepare_cube_preserves_resource_guards(self):
+        body = "if ASCEND_IS_AIC {CrossCoreWaitFlag(0); gemm_v0<x>(); CrossCoreWaitFlag(2); CrossCoreWaitFlag(3); }"
+        for setup, error in (
+            ("if ASCEND_IS_AIC { AscendC::SetFlag<HardEvent::M_MTE1>(6); }", "event instructions escaped"),
+            ("auto buffer = ascend_l1.GetWithOffset<float>(1, 65536);", "L1 region would overlap"),
+        ):
+            with self.subTest(setup=setup), self.assertRaisesRegex(RuntimeError, error):
+                apply_schedule('extern "C" __global__ void main() {' + setup + body + "}")
 
     def test_manager_scopes_and_locked_growth(self):
         from unittest.mock import patch

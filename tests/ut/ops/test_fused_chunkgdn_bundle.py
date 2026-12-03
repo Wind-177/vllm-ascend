@@ -11,13 +11,14 @@ from vllm_ascend.ops.tilelang.gdn import compiler
 from vllm_ascend.ops.tilelang.gdn.specification import Specification
 
 
-@pytest.fixture
-def bundle(tmp_path, monkeypatch):
+@pytest.fixture(params=("aarch64", "x86_64"))
+def bundle(tmp_path, monkeypatch, request):
     cann = tmp_path / "toolkit"
-    info = cann / "aarch64-linux" / "ascend_toolkit_install.info"
+    info = cann / f"{request.param}-linux" / "ascend_toolkit_install.info"
     info.parent.mkdir(parents=True)
     info.write_text("toolkit build A")
     monkeypatch.setenv("ASCEND_HOME_PATH", str(cann))
+    monkeypatch.setattr(compiler.platform, "machine", lambda: request.param)
     monkeypatch.setattr(compiler.importlib.metadata, "version", lambda name: f"test-{name}")
     root = tmp_path / "bundle"
     root.mkdir()

@@ -74,6 +74,11 @@ It requires ASCEND_RT_VISIBLE_DEVICES=-1; the experiment harness additionally
 blocks aclInit/SetDevice/CreateContext. A3 uses the pinned TileLang 0.1.4 ascendc
 backend. This is distinct from the 950-oriented tvm_ffi integration.
 
+The [official Ascend 0.1.4 wheels](https://github.com/tile-ai/tilelang-ascend/releases/tag/TileLang-ascend-v0.1.2.000-release)
+are available for Python 3.12 on aarch64 and x86_64. Use the wheel matching the
+build container's architecture. The CANN fingerprint uses that host architecture's
+installation record. Runtime workers loading an existing bundle do not need TileLang.
+
 The backend drops generic call_extern. Two vector markers with explicit liveness
 are replaced by checked primitive calls. A small Cube resource/ABI stub is replaced
 as one complete scope before CCE compilation, rather than maintaining a second
@@ -81,6 +86,10 @@ inverse implementation. Its single GEMM/copies retain compiler resources and GM
 bindings only; no stub instructions execute in the final kernel. Generated L1
 allocations must stay below 64 KiB; private double buffers begin at that boundary.
 All helper primitives and the Cube schedule are in `prepare_primitives.h`.
+The compiler selects the unique Cube stub by its expected instructions; it does
+not require a preceding resource-initialization scope. Missing or ambiguous stubs,
+overlapping L1 allocations and generated Cube events outside the owned scope
+are rejected.
 
 | Input | Specialization / cache behavior |
 |---|---|
