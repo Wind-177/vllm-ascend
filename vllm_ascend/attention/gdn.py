@@ -40,6 +40,7 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
+from vllm_ascend.attention.gdn_config import get_gdn_prefill_config
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -50,7 +51,11 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.gdn_checkpoint import (
+    ensure_gdn_checkpoint_workspace,
+    run_gdn_checkpoint_prefill,
+    uses_gdn_checkpoint_prefill,
+)
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
@@ -59,6 +64,24 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+
+
+def _can_run_fused_prefill(layer, pcp_group) -> bool:
+    if pcp_group is not None or get_gdn_prefill_config(layer.vllm_config).backend != "tilelang_fused":
+        return False
+    from vllm_ascend.ops.tilelang.gdn.integration import can_use_fused_prefill_mode
+
+    if not can_use_fused_prefill_mode(layer.vllm_config) or uses_gdn_checkpoint_prefill(layer):
+        return False
+    metadata = get_forward_context().attn_metadata
+    meta = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
+    return (
+        meta is not None
+        and meta.num_prefills > 0
+        and meta.num_decodes == 0
+        and meta.num_spec_decodes == 0
+        and meta.checkpoint is None
+    )
 
 
 @lru_cache(maxsize=1)
@@ -588,14 +611,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             device=hidden_states.device,
         )
 
-        torch.ops.vllm.qwen_gdn_attention_core(
-            mixed_qkv,
-            b,
-            a,
-            core_attn_out,
-            self.prefix,
-            False,
-        )
+        norm_fused = False
+        if _can_run_fused_prefill(self, pcp_group):
+            # The eager call preserves the KV connector hooks inside _forward_core.
+            norm_fused = self._forward_core(mixed_qkv, b, a, core_attn_out, fused_z=z)
+        else:
+            torch.ops.vllm.qwen_gdn_attention_core(
+                mixed_qkv,
+                b,
+                a,
+                core_attn_out,
+                self.prefix,
+                False,
+            )
 
         # ============================================================
         # Part 3: Output Projection
@@ -603,8 +631,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         z_shape_og = z.shape
         # Reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
+        if not norm_fused:
+            z = z.reshape(-1, z.shape[-1])
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         out, _ = self.out_proj(core_attn_out)
@@ -620,6 +649,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
+        fused_z: torch.Tensor | None = None,
     ):
         """
         Core attention computation (called by custom op).
@@ -656,6 +686,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self_kv_cache = self.kv_cache
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
+        direct_output = False
+        norm_fused = False
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         b = b[:num_actual_tokens]
@@ -1056,31 +1088,47 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                 )
 
-            # Both fused prefill kernels (torch_npu.npu_chunk_gated_delta_rule and
-            # fla_npu's chunk_gated_delta_rule_fwd) only support bfloat16 inputs.
-            # Gate on the model dtype so fp16 models (e.g. ColQwen3.5) fall back
-            # to the Triton pipeline instead of hitting an aclnn dtype error.
-            use_checkpoint_prefill = (
-                getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
-            )
+            # The fused prefill backends require bfloat16 inputs.
+            use_checkpoint_prefill = uses_gdn_checkpoint_prefill(self)
             supports_fused_prefill = (
                 query_non_spec.dtype == torch.bfloat16
                 and not use_checkpoint_prefill
                 and (head_sharded_pcp or get_pcp_group().world_size == 1)
             )
-            use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL
-            )
-            fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            # The built-in fused operator is NPU-only. Keep CPU/unit-test
-            # dispatch on the Triton-compatible path even when its availability
-            # probe was cached globally.
-            use_fused_chunk = (
-                fla_gdn_prefill_op is None
+            fused_result = None
+            initial_state = None
+            if fused_z is not None and supports_fused_prefill:
+                from vllm_ascend.ops.tilelang.gdn.integration import try_fused_prefill
+
+                # BF16 cache rows widen exactly to the FP32 recurrence ABI.
+                initial_state = gather_ssm_states(
+                    ssm_state,
+                    prefill_state_indices,
+                    prefill_has_initial_state,
+                    output_dtype=torch.float32 if ssm_state.dtype == torch.bfloat16 else ssm_state.dtype,
+                )
+                fused_result = try_fused_prefill(
+                    self,
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    initial_state,
+                    attn_metadata.non_spec_prefill_metadata.chunk,
+                    core_attn_out[:num_actual_tokens],
+                    fused_z[:num_actual_tokens],
+                )
+                if fused_result is None and initial_state.dtype != ssm_state.dtype:
+                    # A fallback gathers from the original cache in its own dtype.
+                    initial_state = None
+            fla_gdn_prefill_op = None
+            if (
+                fused_result is None
                 and supports_fused_prefill
-                and query_non_spec.device.type != "cpu"
-                and AscendGatedDeltaNetAttention._probe_fused_chunk()
-            )
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
+            ):
+                fla_gdn_prefill_op = _get_fla_gdn_prefill_op()
             # Keep the same numerical recurrence on cold requests and
             # cache-hit tails, even when the tail creates no new checkpoint.
             if use_checkpoint_prefill:
@@ -1097,49 +1145,55 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     initial_state,
                 )
                 scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
-            elif fla_gdn_prefill_op is not None:
-                initial_state = gather_ssm_states(
-                    ssm_state,
-                    prefill_state_indices,
-                    prefill_has_initial_state,
-                )
-                # The A5 chunk32 kernel applies sigmoid internally: pass raw b,
-                # while decode and other prefill routes keep the processed beta.
-                # beta = sigmoid(b); dt_bias belongs only to the decay gate
-                # g = -exp(A_log) * softplus(a + dt_bias), computed above.
-                beta_fla = beta_non_spec
-                if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
-                    beta_fla = b.unsqueeze(0)
-                    if has_spec_decode:
-                        beta_fla = beta_fla.index_select(1, non_spec_token_indx)
-                    if split_non_spec:
-                        beta_fla = beta_fla[:, num_decode_tokens:]
-                (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_fla,
-                    initial_state=initial_state,
-                    scale=key_non_spec.shape[-1] ** -0.5,
-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
-                    fused_fwd=fla_gdn_prefill_op,
-                )
+            elif fused_result is not None or fla_gdn_prefill_op is not None:
+                if fused_result is not None:
+                    core_attn_out_non_spec, last_recurrent_state, norm_fused = fused_result
+                    direct_output = True
+                else:
+                    if initial_state is None:
+                        initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
+                    # Only the A5 FLA chunk32 operator expects raw b and
+                    # applies sigmoid internally. TileLang uses processed beta.
+                    beta_fla = beta_non_spec
+                    if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
+                        beta_fla = b.unsqueeze(0)
+                        if has_spec_decode:
+                            beta_fla = beta_fla.index_select(1, non_spec_token_indx)
+                        if split_non_spec:
+                            beta_fla = beta_fla[:, num_decode_tokens:]
+                    (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
+                        q=query_non_spec,
+                        k=key_non_spec,
+                        v=value_non_spec,
+                        g=g_non_spec,
+                        beta=beta_fla,
+                        initial_state=initial_state,
+                        scale=key_non_spec.shape[-1] ** -0.5,
+                        prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+                        fused_fwd=fla_gdn_prefill_op,
+                    )
                 scatter_ssm_states_(
                     ssm_state,
                     prefill_state_indices,
                     last_recurrent_state.to(ssm_state.dtype).contiguous(),
                 )
-            elif use_fused_chunk:
+            elif (
+                supports_fused_prefill
+                and query_non_spec.device.type != "cpu"
+                and AscendGatedDeltaNetAttention._probe_fused_chunk()
+            ):
                 # Gather only the selected rows. Generic advanced indexing first
                 # materializes the complete cache when ssm_state has a padded
                 # batch stride under the hybrid KV-cache manager.
-                initial_state = gather_ssm_states(
-                    ssm_state,
-                    prefill_state_indices,
-                    prefill_has_initial_state,
-                    output_dtype=torch.bfloat16,
-                )
+                if initial_state is None:
+                    initial_state = gather_ssm_states(
+                        ssm_state,
+                        prefill_state_indices,
+                        prefill_has_initial_state,
+                        output_dtype=torch.bfloat16,
+                    )
+                else:
+                    initial_state = initial_state.to(torch.bfloat16)
                 core_attn_out_non_spec, last_recurrent_state = (
                     AscendGatedDeltaNetAttention._chunk_gated_delta_rule_fused(
                         q=query_non_spec,
@@ -1163,15 +1217,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # first copy the entire cache on NPU. Gather only the selected
                 # rows there; a packed contiguous cache keeps the plain index.
                 padded_state = ssm_state.stride(0) != ssm_state[0].numel()
-                if padded_state:
-                    initial_state = gather_ssm_states(
-                        ssm_state,
-                        prefill_state_indices,
-                        prefill_has_initial_state,
-                    )
-                else:
-                    initial_state = ssm_state[prefill_state_indices]
-                    clear_ssm_states(initial_state, prefill_has_initial_state)
+                if initial_state is None:
+                    if padded_state:
+                        initial_state = gather_ssm_states(
+                            ssm_state,
+                            prefill_state_indices,
+                            prefill_has_initial_state,
+                        )
+                    else:
+                        initial_state = ssm_state[prefill_state_indices]
+                        clear_ssm_states(initial_state, prefill_has_initial_state)
                 (core_attn_out_non_spec, last_recurrent_state) = chunk_gated_delta_rule(
                     q=query_non_spec,
                     k=key_non_spec,
@@ -1230,6 +1285,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out[:num_actual_tokens] = merged_out.squeeze(0)
         elif has_spec_decode:
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
-        else:
+        elif not direct_output:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
         maybe_save_kv_layer_to_connector(self.prefix, [])
+        return norm_fused
